@@ -30,6 +30,7 @@ __all__ = [
     "RotationTransform",
     "ColorTransform",
     "PILColorTransform",
+    "AlbumentationsTransform",
 ]
 
 
@@ -302,6 +303,81 @@ class PILColorTransform(ColorTransform):
     def apply_image(self, img):
         img = Image.fromarray(img)
         return np.asarray(super().apply_image(img))
+
+
+class AlbumentationsTransform(Transform):
+    """
+    A class that wraps an albumentations transform.
+    """
+
+    def __init__(self, aug, params, img_height, img_width):
+        """
+        Args:
+            aug (albumentations.BasicTransform):
+            params (dict): parameters for the albumentations transform
+            img_height (int): height of the image to be transformed
+            img_width (int): width of the image to be transformed
+        """
+        self.aug = aug
+        self.params = params
+        self.img_height_orig = img_height
+        self.img_width_orig = img_width
+        self.img_height_tfm = None
+        self.img_width_tfm = None
+
+    def apply_image(self, image):
+        res = self.aug.apply(image, **self.params)
+        self.img_height_tfm, self.img_width_tfm = res.shape[:2]
+        return res
+
+    def apply_box(self, box: np.ndarray) -> np.ndarray:
+        assert (
+            self.img_height_tfm is not None and self.img_width_tfm is not None
+        ), "Image must be transformed first before applying bounding box transformations."
+
+        # Note that just like the base Transform class, bbox coordinates are
+        # expected to be in XYXY_ABS format. Albumentations expects XYXY_REL format.
+
+        h, w = self.img_height_orig, self.img_width_orig
+        box_rel = box / [w, h, w, h]
+
+        # albumentations 2.0 的 apply_to_bboxes 需要 ndarray（讀 .size
+        # 屬性），傳 list 會在內部拋 AttributeError。舊版 detectron2 用
+        # .tolist() 配合 except AttributeError，在 2.0 下會靜默回傳未
+        # 轉換的 box —— 空間 op 下 GT 會停在 pre-transform 座標系。
+        try:
+            res = np.array(self.aug.apply_to_bboxes(box_rel, **self.params))
+        except AttributeError:
+            # 保留舊行為當作最後 fallback：如果這個 aug 根本不支援
+            # bbox（例如某些純影像 op），回傳原 box。
+            return box
+
+        # In case the albumentations transform drops the bounding box (e.g. because it is out of bounds),
+        # we need to ensure that the number of boxes is the same as before the transform.
+        if len(res) == 0:
+            res = np.zeros((1, 4))  # idea is that this box will get filtered out later
+
+        h, w = self.img_height_tfm, self.img_width_tfm
+        res = res * [w, h, w, h]
+
+        return res
+
+    def apply_segmentation(self, segmentation: np.ndarray) -> np.ndarray:
+        try:
+            return self.aug.apply_to_mask(segmentation, **self.params)
+        except AttributeError:
+            return segmentation
+
+    def apply_coords(self, coords: np.ndarray) -> np.ndarray:
+        # 目前所有透過 T.Albumentations 接進來的 op 必須是 photometric
+        # (Sharpen / UnsharpMask / GaussNoise / Downscale / Brightness 等)，
+        # 不會改變幾何，所以 coords / polygon 點原樣回傳即可。
+        #
+        # ⚠ 旋轉 / 仿射 / 翻轉等幾何 op 一律走 detectron2 原生
+        # (T.RandomRotation / T.RandomFlip / T.RandomCrop)，不要包成
+        # T.Albumentations(A.Rotate(...))──那會在這裡靜默傳回原座標、
+        # polygon mask 跟旋轉後的影像對不上，且不會噴錯。
+        return coords
 
 
 def HFlip_rotated_box(transform, rotated_boxes):

@@ -23,7 +23,7 @@ from PIL import Image
 from detectron2.structures import Boxes, pairwise_iou
 
 from .augmentation import Augmentation, _transform_to_aug
-from .transform import ExtentTransform, ResizeTransform, RotationTransform
+from .transform import AlbumentationsTransform, ExtentTransform, ResizeTransform, RotationTransform
 
 __all__ = [
     "FixedSizeCrop",
@@ -42,6 +42,7 @@ __all__ = [
     "RandomCrop_CategoryAreaConstraint",
     "RandomResize",
     "MinIoURandomCrop",
+    "AlbumentationsTransform",
 ]
 
 
@@ -734,3 +735,45 @@ class MinIoURandomCrop(Augmentation):
                     if not mask.any():
                         continue
                 return CropTransform(int(left), int(top), int(new_w), int(new_h))
+
+
+class Albumentations(Augmentation):
+    """
+    Wrap an augmentation from the albumentations library:
+    https://github.com/albumentations-team/albumentations/.
+    Image, Bounding Box and Segmentation are supported.
+    """
+
+    def __init__(self, aug):
+        """
+        Args:
+            aug (albumentations.BasicTransform): albumentations transform
+        """
+        self._aug = aug
+
+    def get_transform(self, image):
+        do = self._rand_range() < self._aug.p
+        if do:
+            params = self.prepare_params(image)
+            h, w = image.shape[:2]
+            return AlbumentationsTransform(self._aug, params, h, w)
+        else:
+            return NoOpTransform()
+
+    def prepare_params(self, image):
+        params = self._aug.get_params()
+        data = {"image": image}
+        # albumentations 2.0 之後 targets_as_params 永遠是空 list；改用是否
+        # 提供 get_params_dependent_on_data 來判斷。例如 A.GaussNoise 需要
+        # 預先計算的 noise_map，要走這條路。
+        # 另外 albumentations 2.0 內的 get_params_dependent_on_data 會讀
+        # params["shape"] (e.g. A.CenterCrop)，而正常管線是由 Compose 塞
+        # 進去的；這裡手動補上。
+        if hasattr(self._aug, "get_params_dependent_on_data"):
+            params.setdefault("shape", image.shape)
+            params.update(self._aug.get_params_dependent_on_data(params, data))
+        elif self._aug.targets_as_params:  # albumentations 1.x fallback
+            params.update(self._aug.get_params_dependent_on_targets(data))
+        if hasattr(self._aug, "update_params"):
+            params = self._aug.update_params(params, **{"image": image})
+        return params
