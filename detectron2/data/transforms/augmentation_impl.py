@@ -42,7 +42,7 @@ __all__ = [
     "RandomCrop_CategoryAreaConstraint",
     "RandomResize",
     "MinIoURandomCrop",
-    "AlbumentationsTransform",
+    "Albumentations",
 ]
 
 
